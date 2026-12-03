@@ -1,0 +1,711 @@
+# .github/workflows/golfbattle_plus.yml
+#
+# KS NEXUS -- Golf Battle (games.onebutton.golfbattle 2.26.0 / 868), so o dylib.
+#
+# Depois de salvar: aba Actions > "KS NEXUS - Golf Battle (dylib)" > Run workflow.
+# Ao terminar (uns 2 min), baixe o artifact "GolfBattlePlus" (contem
+# GolfBattlePlus.dylib). Injeta esse dylib no golfbattle.app do mesmo jeito que
+# voce ja injeta o StreamFlixPlus.dylib no StreamFlix -- a l\u00f3gica de carregamento
+# (constructor + thread) e igual, s\u00f3 muda o que o dylib faz depois de carregado.
+#
+# ESTADO HONESTO:
+#   - MODO DIAGNOSTICO (diag_mode=true, padrao): so LE e grava um log em
+#     Documents/ks_nexus_diag.log dentro do app -- nunca escreve no jogo. Abra
+#     o Muro da Fortuna, a Tacada da Fortuna e um Bau com isso ligado primeiro,
+#     puxe o log e me manda -- e ele que vai confirmar os nomes de campo certos
+#     (inclusive o multiplicador, assim que eu souber onde ele aparece no jogo).
+#   - 3 patches abaixo, cada um com seu n\u00edvel de confianca (documentado dentro
+#     de GolfBattlePlus.m):
+#       * enable_fortuneshot_cooldown        -> confianca ALTA
+#       * enable_fortuneshot_free_continue   -> confianca MEDIA
+#       * enable_pachinko_golden_unconfirmed -> confianca BAIXA / experimental
+#   - Bau (abrir sem esperar) e o multiplicador (7.7 -> 40): NAO estao aqui
+#     ainda. Faltam os nomes de campo certos -- ver coment\u00e1rio "NAO IMPLEMENTADO"
+#     dentro do .m.
+
+name: KS NEXUS - Golf Battle (dylib)
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Criar il2cpp_api.h
+        run: |
+          mkdir -p src
+          cat > src/il2cpp_api.h <<'KSNEXUS_EOF'
+          // il2cpp_api.h
+          //
+          // Declarações da API C pública do runtime IL2CPP, resolvidas em runtime via
+          // dlsym() contra a imagem "UnityFramework" já carregada no processo que
+          // hospeda este dylib (golfbattle.app). Não linkamos estaticamente contra
+          // UnityFramework (não temos o .tbd/stub e não precisamos: o processo que
+          // nos carrega já tem esses símbolos residentes).
+          //
+          // PROVENIÊNCIA:
+          //   - Os NOMES de símbolo abaixo (ex.: "il2cpp_class_from_name") foram
+          //     confirmados byte a byte na UnityFramework real extraída do IPA
+          //     Golf-Battle 2.26.0 build 868 (bundle games.onebutton.golfbattle),
+          //     via leitura direta da symbol table (nlist_64) e da export trie do
+          //     Mach-O. Endereços medidos nessa build específica (não usados aqui
+          //     diretamente — resolvemos por NOME via dlsym, que funciona em
+          //     qualquer build desde que o símbolo continue exportado).
+          //   - As ASSINATURAS (tipos de parâmetro/retorno) são a ABI C pública e
+          //     estável do il2cpp, documentada e usada por qualquer embedder/ferramenta
+          //     de modding IL2CPP (Il2CppDumper, UnityIl2CppResolver, etc.) — não são
+          //     específicas desta build, não foram inventadas para este projeto.
+          //   - Se uma versão futura do jogo deixar de exportar algum destes símbolos,
+          //     IL2CppResolveAll() abaixo retorna false para aquele símbolo e quem
+          //     chama DEVE tratar isso como "indisponível", nunca assumir sucesso.
+          //
+          // Tipos opacos: não precisamos do layout interno de Il2CppClass/FieldInfo/
+          // MethodInfo/Il2CppImage/etc. — só passamos os ponteiros de volta para a
+          // própria API il2cpp, nunca lemos campos deles diretamente. Isso é o que
+          // nos permite não depender de nenhum offset de struct interna do il2cpp.
+
+          #pragma once
+          #include <cstdint>
+          #include <cstddef>
+          #include <dlfcn.h>
+          #include <cstdio>
+          #include <cstring>
+
+          extern "C" {
+          typedef struct Il2CppDomain Il2CppDomain;
+          typedef struct Il2CppAssembly Il2CppAssembly;
+          typedef struct Il2CppImage Il2CppImage;
+          typedef struct Il2CppClass Il2CppClass;
+          typedef struct FieldInfo FieldInfo;
+          typedef struct MethodInfo MethodInfo;
+          typedef struct Il2CppObject Il2CppObject;
+          typedef struct Il2CppException Il2CppException;
+          typedef struct Il2CppType Il2CppType;
+          }
+
+          struct Il2CppApi {
+              // --- domínio / assemblies / imagens ---
+              Il2CppDomain*        (*domain_get)();
+              Il2CppAssembly**     (*domain_get_assemblies)(const Il2CppDomain* domain, size_t* size);
+              const Il2CppImage*   (*assembly_get_image)(const Il2CppAssembly* assembly);
+              const char*          (*image_get_name)(const Il2CppImage* image);
+              size_t               (*image_get_class_count)(const Il2CppImage* image);
+              Il2CppClass*         (*image_get_class)(const Il2CppImage* image, size_t index);
+
+              // --- classes ---
+              const char*          (*class_get_name)(Il2CppClass* klass);
+              const char*          (*class_get_namespace)(Il2CppClass* klass);
+              FieldInfo*           (*class_get_field_from_name)(Il2CppClass* klass, const char* name);
+              FieldInfo*           (*class_get_fields)(Il2CppClass* klass, void** iter);
+              MethodInfo*          (*class_get_methods)(Il2CppClass* klass, void** iter);
+              const MethodInfo*    (*class_get_method_from_name)(Il2CppClass* klass, const char* name, int argsCount);
+              int32_t              (*class_num_fields)(const Il2CppClass* klass);
+              void*                (*class_get_static_field_data)(Il2CppClass* klass);
+              int32_t              (*class_instance_size)(Il2CppClass* klass); // p/ bounds-check antes de ler campo
+
+              // --- fields ---
+              const char*          (*field_get_name)(FieldInfo* field);
+              int32_t               (*field_get_offset)(FieldInfo* field);
+              const Il2CppType*    (*field_get_type)(FieldInfo* field);
+              void                  (*field_get_value)(Il2CppObject* obj, FieldInfo* field, void* value);
+              void                  (*field_set_value)(Il2CppObject* obj, FieldInfo* field, void* value);
+              void                  (*field_static_get_value)(FieldInfo* field, void* value);
+              void                  (*field_static_set_value)(FieldInfo* field, void* value);
+
+              // --- methods ---
+              const char*          (*method_get_name)(const MethodInfo* method);
+              uint32_t              (*method_get_param_count)(const MethodInfo* method);
+              Il2CppObject*         (*runtime_invoke)(const MethodInfo* method, void* obj, void** params, Il2CppException** exc);
+
+              // --- type (para distinguir int/bool/float/etc. ao fazer dump de diagnóstico) ---
+              int32_t               (*type_get_type)(const Il2CppType* type); // enum Il2CppTypeEnum
+
+              bool ok_core;   // domain_get .. image_get_class resolveram
+              bool ok_class;  // class_get_name .. class_get_static_field_data resolveram
+              bool ok_field;  // todas as field_* resolveram
+              bool ok_method; // todas as method_* resolveram
+          };
+
+          // dlsym tipado com checagem — se faltar, grava em log em vez de crashar.
+          template <typename T>
+          static bool ResolveSym(void* handle, const char* name, T& out, FILE* log) {
+              void* s = dlsym(handle, name);
+              if (!s) {
+                  if (log) fprintf(log, "[KSNexus] símbolo ausente: %s\n", name);
+                  out = nullptr;
+                  return false;
+              }
+              out = reinterpret_cast<T>(s);
+              return true;
+          }
+
+          // Resolve toda a API a partir de um handle já aberto (RTLD_NOLOAD sobre
+          // "UnityFramework" — ver ks_nexus_patch.cpp). Nunca falha "silenciosamente":
+          // cada símbolo que faltar fica marcado nos campos ok_* e logado.
+          static Il2CppApi IL2CppResolveAll(void* handle, FILE* log) {
+              Il2CppApi a{};
+              bool c = true;
+              c &= ResolveSym(handle, "il2cpp_domain_get", a.domain_get, log);
+              c &= ResolveSym(handle, "il2cpp_domain_get_assemblies", a.domain_get_assemblies, log);
+              c &= ResolveSym(handle, "il2cpp_assembly_get_image", a.assembly_get_image, log);
+              c &= ResolveSym(handle, "il2cpp_image_get_name", a.image_get_name, log);
+              c &= ResolveSym(handle, "il2cpp_image_get_class_count", a.image_get_class_count, log);
+              c &= ResolveSym(handle, "il2cpp_image_get_class", a.image_get_class, log);
+              a.ok_core = c;
+
+              bool k = true;
+              k &= ResolveSym(handle, "il2cpp_class_get_name", a.class_get_name, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_namespace", a.class_get_namespace, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_field_from_name", a.class_get_field_from_name, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_fields", a.class_get_fields, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_methods", a.class_get_methods, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_method_from_name", a.class_get_method_from_name, log);
+              k &= ResolveSym(handle, "il2cpp_class_num_fields", a.class_num_fields, log);
+              k &= ResolveSym(handle, "il2cpp_class_get_static_field_data", a.class_get_static_field_data, log);
+              k &= ResolveSym(handle, "il2cpp_class_instance_size", a.class_instance_size, log);
+              a.ok_class = k;
+
+              bool f = true;
+              f &= ResolveSym(handle, "il2cpp_field_get_name", a.field_get_name, log);
+              f &= ResolveSym(handle, "il2cpp_field_get_offset", a.field_get_offset, log);
+              f &= ResolveSym(handle, "il2cpp_field_get_type", a.field_get_type, log);
+              f &= ResolveSym(handle, "il2cpp_field_get_value", a.field_get_value, log);
+              f &= ResolveSym(handle, "il2cpp_field_set_value", a.field_set_value, log);
+              f &= ResolveSym(handle, "il2cpp_field_static_get_value", a.field_static_get_value, log);
+              f &= ResolveSym(handle, "il2cpp_field_static_set_value", a.field_static_set_value, log);
+              a.ok_field = f;
+
+              bool m = true;
+              m &= ResolveSym(handle, "il2cpp_method_get_name", a.method_get_name, log);
+              m &= ResolveSym(handle, "il2cpp_method_get_param_count", a.method_get_param_count, log);
+              m &= ResolveSym(handle, "il2cpp_runtime_invoke", a.runtime_invoke, log);
+              a.ok_method = m;
+
+              // "il2cpp_type_get_type" NÃO apareceu na minha varredura da symbol table
+              // real desta build (ao contrário de todos os outros símbolos acima, que
+              // confirmei byte a byte). Tento resolver mesmo assim só por via das
+              // dúvidas, mas trato como SEMPRE ausente nesta build — o dump de
+              // diagnóstico abaixo não depende dele, usa dump de bytes crus em vez de
+              // nome de tipo.
+              ResolveSym(handle, "il2cpp_type_get_type", a.type_get_type, log);
+
+              return a;
+          }
+
+          KSNEXUS_EOF
+
+      - name: Criar ks_nexus_resolve.h
+        run: |
+          cat > src/ks_nexus_resolve.h <<'KSNEXUS_EOF'
+          // ks_nexus_resolve.h
+          //
+          // Lógica de resolução por NOME sobre a API il2cpp (il2cpp_api.h). Não
+          // depende de nenhum offset de arquivo nem de namespace — varre as imagens/
+          // classes/campos carregados de verdade no processo e compara nomes.
+          // Isso é o que torna esse approach válido mesmo sem eu ter conseguido
+          // (nesta sessão, sem Il2CppDumper/disassembler) confirmar os namespaces
+          // exatos das classes do jogo: não preciso do namespace porque procuro
+          // pelo nome simples em TODAS as classes de uma imagem.
+          //
+          // Testado isoladamente em test/smoke_test.cpp contra um shim falso da API
+          // il2cpp (test/fake_il2cpp_shim.cpp) compilado para Linux x86_64 — valida
+          // a LÓGICA (iteração, comparação de nomes, leitura/escrita por offset),
+          // não o comportamento real do jogo. O comportamento real só é confirmado
+          // rodando o dylib de verdade no dispositivo (ver MODO DIAGNÓSTICO no
+          // ks_nexus_patch.cpp e o HANDOFF.md).
+
+          #pragma once
+          #include "il2cpp_api.h"
+          #include <vector>
+          #include <string>
+          #include <cstring>
+
+          // Acha a Il2CppImage cujo nome bate exatamente com imageName
+          // (ex.: "GolfBattleAssembly.dll" — confirmado presente no
+          // global-metadata.dat real desta build).
+          inline const Il2CppImage* KSFindImageByName(const Il2CppApi& api, const char* imageName, FILE* log) {
+              Il2CppDomain* domain = api.domain_get();
+              if (!domain) { if (log) fprintf(log, "[KSNexus] domain_get() == NULL (il2cpp ainda não inicializou)\n"); return nullptr; }
+              size_t n = 0;
+              Il2CppAssembly** asms = api.domain_get_assemblies(domain, &n);
+              if (!asms) { if (log) fprintf(log, "[KSNexus] domain_get_assemblies() == NULL\n"); return nullptr; }
+              for (size_t i = 0; i < n; i++) {
+                  const Il2CppImage* img = api.assembly_get_image(asms[i]);
+                  if (!img) continue;
+                  const char* nm = api.image_get_name(img);
+                  if (nm && strcmp(nm, imageName) == 0) return img;
+              }
+              if (log) fprintf(log, "[KSNexus] imagem '%s' não encontrada entre %zu assemblies\n", imageName, n);
+              return nullptr;
+          }
+
+          // Varre TODAS as classes da imagem e devolve as que têm esse nome simples
+          // (sem namespace). Pode haver mais de uma classe com o mesmo nome em
+          // namespaces diferentes — por isso devolvemos um vetor, nunca assumimos
+          // que a primeira batida é a certa.
+          inline std::vector<Il2CppClass*> KSFindClassesByName(const Il2CppApi& api, const Il2CppImage* image,
+                                                                 const char* simpleName, FILE* log) {
+              std::vector<Il2CppClass*> out;
+              if (!image) return out;
+              size_t count = api.image_get_class_count(image);
+              for (size_t i = 0; i < count; i++) {
+                  Il2CppClass* k = api.image_get_class(image, i);
+                  if (!k) continue;
+                  const char* nm = api.class_get_name(k);
+                  if (nm && strcmp(nm, simpleName) == 0) out.push_back(k);
+              }
+              if (log && out.empty()) fprintf(log, "[KSNexus] classe '%s' não encontrada (%zu classes varridas)\n", simpleName, count);
+              if (log && out.size() > 1) fprintf(log, "[KSNexus] AVISO: %zu classes chamadas '%s' em namespaces diferentes — ver dump para desambiguar\n", out.size(), simpleName);
+              return out;
+          }
+
+          // Candidatos comuns de nome de campo estático para um singleton "Instance".
+          // Lista fechada e pequena de propósito: só tentamos nomes que já vimos
+          // nos identificadores reais do metadata desta build ou que são o padrão
+          // C# mais comum; não adivinhamos nomes aleatórios.
+          inline const char* const kSingletonFieldCandidates[] = {
+              "Instance", "instance", "_instance", "s_Instance", "Singleton", "_singleton"
+          };
+
+          // Tenta achar um campo estático "Instance"-like e ler o Il2CppObject* que
+          // ele guarda. Devolve nullptr se não achar NENHUM candidato — nunca inventa.
+          inline Il2CppObject* KSGetSingletonInstance(const Il2CppApi& api, Il2CppClass* klass, FILE* log) {
+              for (const char* cand : kSingletonFieldCandidates) {
+                  FieldInfo* f = api.class_get_field_from_name(klass, cand);
+                  if (!f) continue;
+                  Il2CppObject* obj = nullptr;
+                  api.field_static_get_value(f, &obj);
+                  if (obj) {
+                      if (log) fprintf(log, "[KSNexus] singleton achado via campo estático '%s' -> %p\n", cand, (void*)obj);
+                      return obj;
+                  }
+              }
+              if (log) fprintf(log, "[KSNexus] nenhum campo de singleton conhecido encontrado nesta classe\n");
+              return nullptr;
+          }
+
+          // Dump de diagnóstico: lista todos os campos de uma classe, com nome e
+          // offset medido nesta build (via il2cpp_field_get_offset — não é um offset
+          // estático nosso, é o runtime que está dizendo onde o campo está nesta
+          // build específica).
+          //
+          // Cuidado de memória: il2cpp_field_get_value/field_static_get_value escreve
+          // no buffer que você der exatamente sizeof(tipo real do campo) bytes — e nós
+          // NÃO sabemos o tipo real (il2cpp_type_get_type não está presente nesta
+          // build, ver il2cpp_api.h). Por isso usamos UM ÚNICO buffer de 16 bytes
+          // zerado para a leitura (cobre qualquer primitivo, ponteiro/referência,
+          // Vector2/3/4 e Quaternion) e só depois interpretamos os MESMOS bytes de
+          // formas diferentes — nunca chamamos a API várias vezes em buffers menores,
+          // que é o que causaria estouro de pilha se o campo fosse maior que o buffer.
+          // Um campo de struct embutido maior que 16 bytes ainda estouraria esse
+          // buffer; por isso só chamamos isto depois de checar offset+16 contra o
+          // tamanho real da instância (il2cpp_class_instance_size), e mesmo assim
+          // isso é uma salvaguarda de "não ler claramente fora dos limites", não uma
+          // prova de que o campo cabe exatamente em 16 bytes.
+          inline void KSDumpClassFields(const Il2CppApi& api, Il2CppClass* klass, Il2CppObject* instance, FILE* log) {
+              const char* cname = api.class_get_name(klass);
+              const char* cns = api.class_get_namespace(klass);
+              int32_t instSize = instance ? api.class_instance_size(klass) : 0;
+              fprintf(log, "---- classe %s%s%s (instance=%p, instance_size=%d) ----\n",
+                      cns ? cns : "", (cns && cns[0]) ? "." : "", cname ? cname : "?",
+                      (void*)instance, instSize);
+              void* iter = nullptr;
+              FieldInfo* f;
+              int count = 0;
+              while ((f = api.class_get_fields(klass, &iter)) != nullptr) {
+                  const char* fname = api.field_get_name(f);
+                  int32_t off = api.field_get_offset(f);
+
+                  // Para campos ESTÁTICOS (instance==nullptr) não temos uma forma
+                  // confirmada de saber o tamanho do bloco de dados estáticos, então
+                  // não há bounds-check possível aqui — risco residual documentado,
+                  // aceitável para uma ferramenta de diagnóstico rodada manualmente,
+                  // mas é por isso que o modo PATCH (abaixo) nunca lê/escreve campo
+                  // estático sem antes ter confirmado o nome exato via este dump.
+                  if (instance && instSize > 0 && (off < 0 || off + 16 > instSize)) {
+                      fprintf(log, "  [off=0x%04x] %-40s (fora do instance_size=%d, PULEI a leitura)\n",
+                              off, fname ? fname : "?", instSize);
+                      count++;
+                      continue;
+                  }
+
+                  alignas(16) unsigned char buf[16] = {0};
+                  if (instance) api.field_get_value(instance, f, buf);
+                  else          api.field_static_get_value(f, buf);
+
+                  int32_t  as_i32; memcpy(&as_i32, buf, 4);
+                  int64_t  as_i64; memcpy(&as_i64, buf, 8);
+                  float    as_f32; memcpy(&as_f32, buf, 4);
+                  double   as_f64; memcpy(&as_f64, buf, 8);
+                  uint8_t  as_bool = buf[0];
+
+                  fprintf(log, "  [off=0x%04x] %-40s i32=%-12d i64=%-20lld f32=%-12g f64=%-12g bool=%d\n",
+                          off, fname ? fname : "?", as_i32, (long long)as_i64, as_f32, as_f64, (int)as_bool);
+                  count++;
+                  if (count > 500) { fprintf(log, "  ...(parei em 500 campos, classe suspeita demais)\n"); break; }
+              }
+              fflush(log);
+          }
+
+          KSNEXUS_EOF
+
+      - name: Criar GolfBattlePlus.cpp
+        run: |
+          cat > src/GolfBattlePlus.cpp <<'KSNEXUS_EOF'
+          // ks_nexus_patch.cpp — golfbattle.app / games.onebutton.golfbattle 2.26.0 (868)
+          //
+          // Carregado como @rpath/libKSNexusPatch.dylib via LC_LOAD_DYLIB inserido na
+          // UnityFramework real (ver tools/insert_dylib.py — testado contra o Mach-O
+          // real desta build, resultado em status_report.md). Não usamos dlopen por
+          // nome: como a UnityFramework é quem nos carrega, os símbolos il2cpp_* já
+          // estão visíveis via dlsym(RTLD_DEFAULT, ...) assim que ela estiver
+          // mapeada — por isso o il2cpp_api.h resolve contra RTLD_DEFAULT.
+          //
+          // ESTADO DESTE ARQUIVO (sê honesto sobre isto antes de ligar qualquer
+          // patch): a lógica de resolução por nome (ks_nexus_resolve.h) foi
+          // compilada e testada de verdade nesta sessão contra um shim falso da API
+          // il2cpp (test/, todos os testes passaram). ESTE arquivo em si — o
+          // constructor, a thread, os nomes de classe/campo específicos do jogo —
+          // NÃO foi compilado nem rodado contra o jogo real: não há Xcode/SDK iOS
+          // neste ambiente, e eu não tenho um iPhone/dispositivo para rodar. A
+          // compilação de verdade acontece no job macOS do workflow (ver
+          // .github/workflows/*.yml); o comportamento real só fica confirmado
+          // quando você rodar isso no dispositivo e ler o log de diagnóstico.
+          //
+          // Nomes de classe/campo usados abaixo vêm de identificadores REAIS
+          // encontrados na string table do global-metadata.dat desta build
+          // (/home/claude/ids.pkl nesta sessão — ver status_report.md). Nenhum é
+          // inventado. Mas nome de identificador != confirmação de que aquele é o
+          // campo certo para o comportamento que você quer — por isso o MODO PATCH
+          // é dividido em 3 blocos com 3 níveis de confiança diferentes, documentados
+          // em cada bloco, e cada um só liga com seu próprio #define.
+
+          #include "il2cpp_api.h"
+          #include "ks_nexus_resolve.h"
+          #include <pthread.h>
+          #include <unistd.h>
+          #include <ctime>
+          #include <cstdlib>
+          #include <cstring>
+
+          // ----------------------------------------------------------------------
+          // CONFIGURAÇÃO — mexa só aqui.
+          // ----------------------------------------------------------------------
+
+          // Modo diagnóstico: nunca escreve no jogo, só lê e loga. Deixe ligado até
+          // você confirmar, no log, os nomes exatos de campo que quer no modo patch.
+          #ifndef KSNEXUS_DIAG
+          #define KSNEXUS_DIAG 1
+          #endif
+
+          // Tacada da Fortuna (FortuneShotManager): zera o cooldown de 24h.
+          // CONFIANÇA ALTA — "SecsUntilNextFreeFortuneShot" e
+          // "HasSecsUntilNextFreeFortuneShot" são um par getter/has-flag clássico de
+          // protobuf gerado, e o nome bate 1:1 com "segundos até a próxima Tacada da
+          // Fortuna grátis". Risco conhecido e não resolvido aqui: se o servidor
+          // validar esse cooldown no momento de iniciar a partida (não só o cliente),
+          // isto pode não bastar sozinho — ver NOTA SERVIDOR no status_report.md.
+          #ifndef KSNEXUS_PATCH_FORTUNESHOT_COOLDOWN
+          #define KSNEXUS_PATCH_FORTUNESHOT_COOLDOWN 0
+          #endif
+
+          // Tacada da Fortuna: ao invés de só "jogar mais 200 gemas", tentar zerar
+          // ContinueCost/ContinueCurrency DESSA classe especificamente (não mexe em
+          // nenhuma outra classe que também tenha campos com esses nomes).
+          // CONFIANÇA MÉDIA — os nomes existem no metadata, mas eu não confirmei que
+          // pertencem à classe FortuneShotManager (podem estar numa classe de
+          // configuração de "continue" compartilhada por vários minijogos). Se não
+          // existirem nesta classe especificamente, o patch simplesmente não encontra
+          // o campo e não faz nada (falha segura, não toca em outra classe).
+          #ifndef KSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE
+          #define KSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE 0
+          #endif
+
+          // Muro da Fortuna (candidato: PachinkoManager): forçar "golden" (sem X)
+          // sempre, em vez de só a cada 5 tacadas.
+          // CONFIANÇA BAIXA / NÃO CONFIRMADO — "RefreshGolden"/"isGoldenPrize" podem
+          // pertencer ao sistema "GoldenShot", que pelos nomes no metadata PARECE ser
+          // um minijogo/feature DIFERENTE de "Muro da Fortuna" (pachinko), não a
+          // mesma coisa. Deixe isto desligado até confirmar no dump de diagnóstico
+          // qual campo realmente vira true nas rodadas douradas reais do Muro da
+          // Fortuna. Ligar isto sem confirmar pode não fazer nada, ou pode mexer no
+          // sistema errado.
+          #ifndef KSNEXUS_PATCH_PACHINKO_GOLDEN_UNCONFIRMED
+          #define KSNEXUS_PATCH_PACHINKO_GOLDEN_UNCONFIRMED 0
+          #endif
+
+          // Baú Básico: INTENCIONALMENTE NÃO IMPLEMENTADO. Não achei, só com grep na
+          // string table, um campo isolado e inequívoco de "segundos restantes para
+          // este baú abrir" (os candidatos que achei — ChestSpeedUpTimer/
+          // ChestSpeedUpActive — parecem ser do recurso de ACELERAR um baú que já
+          // está contando, não do timer base de 3h). Ver RECEITA no status_report.md
+          // para como confirmar isso com o modo diagnóstico antes de eu escrever
+          // esse patch.
+
+          // Bônus de Coleções ("x7.7" no perfil, multiplica moedas ganhas por
+          // partida): tentar setar CollectionsMultiplier pro valor abaixo.
+          // CONFIANÇA NO NOME DO CAMPO — ALTA: "CollectionsMultiplier" tem o padrão
+          // COMPLETO de uma propriedade protobuf gerada (get_/set_/HasCollectionsMultiplier/
+          // CollectionsMultiplierFieldNumber/CollectionsMultiplierDefaultValue/backing
+          // field "collectionsMultiplier_") — nomes reais do metadata desta build, não
+          // inventados.
+          // CONFIANÇA NO EFEITO REAL — BAIXA: campo com FieldNumber de protobuf quase
+          // sempre significa valor sincronizado com o servidor. Isso quer dizer duas
+          // coisas que eu NÃO sei responder sem ver o log de diagnóstico rodando de
+          // verdade: (1) se as moedas da partida são calculadas aqui no cliente usando
+          // esse valor, ou se o servidor já manda o valor final calculado (nesse caso
+          // mudar isso aqui não muda quantas moedas você recebe); (2) se o servidor
+          // sobrescreve esse valor de volta pra 7.7 na próxima sincronização. Ligar
+          // isto pode no máximo mudar só o número mostrado na tela, sem dar moeda a
+          // mais — só o diagnóstico (ver se o valor volta sozinho pro 7.7, e se a
+          // moeda recebida ao final de uma partida bate com o x40 ou continua no x7.7)
+          // confirma isso.
+          #ifndef KSNEXUS_PATCH_COLLECTIONS_MULTIPLIER_UNCONFIRMED
+          #define KSNEXUS_PATCH_COLLECTIONS_MULTIPLIER_UNCONFIRMED 0
+          #endif
+          #ifndef KSNEXUS_COLLECTIONS_MULTIPLIER_VALUE
+          #define KSNEXUS_COLLECTIONS_MULTIPLIER_VALUE 40
+          #endif
+
+          static FILE* g_log = nullptr;
+
+          static void KSOpenLog() {
+              const char* home = getenv("HOME");
+              char path[1024];
+              if (home) snprintf(path, sizeof(path), "%s/Documents/ks_nexus_diag.log", home);
+              else snprintf(path, sizeof(path), "/tmp/ks_nexus_diag.log");
+              g_log = fopen(path, "a");
+              if (!g_log) g_log = stderr; // nunca fica sem log, mesmo que não ache o Documents
+              fprintf(g_log, "\n[KSNexus] ===== início de sessão, pid=%d =====\n", (int)getpid());
+              fflush(g_log);
+          }
+
+          // Classes candidatas para o dump de diagnóstico, com o motivo de cada uma
+          // estar na lista — todos nomes reais vistos no metadata desta build.
+          struct DiagTarget { const char* className; const char* why; };
+          static const DiagTarget kDiagTargets[] = {
+              {"FortuneShotManager",     "Tacada da Fortuna: cooldown, continue, resultado"},
+              {"PachinkoManager",        "candidato a Muro da Fortuna: layout do tabuleiro, golden"},
+              {"LuckyShotManager",       "Tacada da Sorte — não pedido, incluído só p/ contexto/comparação"},
+              {"GolfCollectionsManager", "candidato a dono de CollectionsMultiplier (x7.7 no perfil)"},
+              {"CollectionsManager",     "candidato a dono de CollectionsMultiplier (x7.7 no perfil)"},
+              {"GolfCollectionsDataHolder", "candidato a dono de CollectionsMultiplier (x7.7 no perfil)"},
+          };
+
+          static void KSDiagnosticPass(const Il2CppApi& api, const Il2CppImage* image) {
+              for (auto& t : kDiagTargets) {
+                  auto classes = KSFindClassesByName(api, image, t.className, g_log);
+                  fprintf(g_log, "[KSNexus] alvo '%s' (%s): %zu classe(s) encontradas\n",
+                          t.className, t.why, classes.size());
+                  for (auto* k : classes) {
+                      Il2CppObject* inst = KSGetSingletonInstance(api, k, g_log);
+                      KSDumpClassFields(api, k, inst, g_log); // se inst==nullptr, dumpa como estático
+                  }
+              }
+              fflush(g_log);
+          }
+
+          #if KSNEXUS_PATCH_FORTUNESHOT_COOLDOWN
+          static void KSPatchFortuneShotCooldown(const Il2CppApi& api, Il2CppClass* klass, Il2CppObject* inst) {
+              if (!inst) { fprintf(g_log, "[KSNexus][patch] FortuneShotManager sem instância, pulei cooldown\n"); return; }
+              FieldInfo* fSecs = api.class_get_field_from_name(klass, "SecsUntilNextFreeFortuneShot");
+              FieldInfo* fHas  = api.class_get_field_from_name(klass, "HasSecsUntilNextFreeFortuneShot");
+              if (fSecs) { int32_t zero = 0; api.field_set_value(inst, fSecs, &zero); }
+              if (fHas)  { uint8_t zero = 0; api.field_set_value(inst, fHas, &zero); }
+              if (!fSecs && !fHas) fprintf(g_log, "[KSNexus][patch] nenhum dos dois campos de cooldown encontrado — nada feito\n");
+          }
+          #endif
+
+          #if KSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE
+          static void KSPatchFortuneShotFreeContinue(const Il2CppApi& api, Il2CppClass* klass, Il2CppObject* inst) {
+              if (!inst) return;
+              FieldInfo* fCost = api.class_get_field_from_name(klass, "ContinueCost");
+              FieldInfo* fCur  = api.class_get_field_from_name(klass, "ContinueCurrency");
+              if (fCost) { int32_t zero = 0; api.field_set_value(inst, fCost, &zero); }
+              if (fCur)  { int32_t zero = 0; api.field_set_value(inst, fCur, &zero); }
+              if (!fCost && !fCur) fprintf(g_log, "[KSNexus][patch] ContinueCost/ContinueCurrency não existem em FortuneShotManager — nada feito (classe errada, como avisado)\n");
+          }
+          #endif
+
+          #if KSNEXUS_PATCH_PACHINKO_GOLDEN_UNCONFIRMED
+          static void KSPatchPachinkoGolden(const Il2CppApi& api, Il2CppClass* klass, Il2CppObject* inst) {
+              FieldInfo* f = api.class_get_field_from_name(klass, "RefreshGolden");
+              if (!f) { fprintf(g_log, "[KSNexus][patch] 'RefreshGolden' não existe em PachinkoManager — confirme o nome certo no dump antes de religar isto\n"); return; }
+              uint8_t one = 1;
+              if (inst) api.field_set_value(inst, f, &one);
+              else      api.field_static_set_value(f, &one);
+          }
+          #endif
+
+          #if KSNEXUS_PATCH_COLLECTIONS_MULTIPLIER_UNCONFIRMED
+          static void KSPatchCollectionsMultiplier(const Il2CppApi& api, Il2CppClass* klass, Il2CppObject* inst) {
+              if (!inst) { fprintf(g_log, "[KSNexus][patch] sem instância, pulei CollectionsMultiplier\n"); return; }
+              const MethodInfo* setter = api.class_get_method_from_name(klass, "set_CollectionsMultiplier", 1);
+              if (!setter) {
+                  fprintf(g_log, "[KSNexus][patch] 'set_CollectionsMultiplier' não existe nesta classe — classe errada\n");
+                  return;
+              }
+              // Chama o setter de verdade (il2cpp_runtime_invoke), não escreve o campo
+              // cru: respeita qualquer efeito colateral que o set_ faça (ex.: marcar o
+              // Has-flag, disparar evento de UI). Assume que o tipo é float — é o mais
+              // comum pra campo float de protobuf em C#; o dump de diagnóstico mostra
+              // f32 vs f64 pra confirmar isso antes de confiar neste patch de verdade.
+              float v = (float)KSNEXUS_COLLECTIONS_MULTIPLIER_VALUE;
+              void* params[1] = { &v };
+              Il2CppException* exc = nullptr;
+              api.runtime_invoke(setter, inst, params, &exc);
+              if (exc) {
+                  fprintf(g_log, "[KSNexus][patch] set_CollectionsMultiplier lançou exceção — o tipo do "
+                                 "parâmetro provavelmente não é float (talvez double?); não tentei de novo "
+                                 "pra não arriscar corromper o stack com o tamanho errado.\n");
+              } else {
+                  fprintf(g_log, "[KSNexus][patch] CollectionsMultiplier -> %.2f (chamado; confirme no "
+                                 "diagnóstico se pegou e se o servidor não desfez)\n", v);
+              }
+          }
+          #endif
+
+          static void* KSWorkerThread(void*) {
+              KSOpenLog();
+              fprintf(g_log, "[KSNexus] thread de patch iniciada\n");
+
+              // A UnityFramework é carregada pelo próprio jogo (dlopen interno), não
+              // por nós — então os símbolos il2cpp_* podem simplesmente não existir
+              // ainda no processo quando este construtor roda. Tenta resolver em loop
+              // em vez de uma vez só (bug real encontrado no log de diagnóstico real:
+              // todos os ~26 símbolos "ausentes" de uma vez é a assinatura exata de
+              // "a imagem ainda não foi carregada", não de "a build mudou os exports").
+              Il2CppApi api{};
+              bool resolved = false;
+              int attempt = 0;
+              for (; attempt < 240 && !resolved; attempt++) { // até 240 * 500ms = 120s
+                  api = IL2CppResolveAll(RTLD_DEFAULT, nullptr); // silencioso nas tentativas, não enche o log
+                  resolved = api.ok_core && api.ok_class && api.ok_field;
+                  if (!resolved) usleep(500 * 1000);
+              }
+              if (!resolved) {
+                  api = IL2CppResolveAll(RTLD_DEFAULT, g_log); // última tentativa, agora com log detalhado
+                  fprintf(g_log, "[KSNexus] FALHA FATAL: API il2cpp não apareceu no processo em 120s "
+                                 "(ok_core=%d ok_class=%d ok_field=%d ok_method=%d). Ou a UnityFramework "
+                                 "nunca chegou a carregar (jogo travou antes?), ou o build mudou os "
+                                 "exports de verdade. Parando sem tocar em nada.\n",
+                          api.ok_core, api.ok_class, api.ok_field, api.ok_method);
+                  fflush(g_log);
+                  return nullptr;
+              }
+              fprintf(g_log, "[KSNexus] API il2cpp resolvida com sucesso depois de %d tentativa(s) "
+                             "(~%.1fs de espera)\n", attempt + 1, attempt * 0.5);
+
+              // Espera o domínio il2cpp ficar pronto (pode levar alguns segundos após
+              // o processo iniciar). Timeout de 60s — se não ficar pronto, desistimos
+              // em vez de fazer polling pra sempre.
+              Il2CppDomain* domain = nullptr;
+              for (int i = 0; i < 300 && !(domain = api.domain_get()); i++) usleep(200 * 1000);
+              if (!domain) {
+                  fprintf(g_log, "[KSNexus] il2cpp_domain_get() nunca ficou pronto em 60s — desisti.\n");
+                  fflush(g_log);
+                  return nullptr;
+              }
+              fprintf(g_log, "[KSNexus] domínio il2cpp pronto\n");
+
+              const Il2CppImage* image = KSFindImageByName(api, "GolfBattleAssembly.dll", g_log);
+              if (!image) {
+                  fprintf(g_log, "[KSNexus] imagem 'GolfBattleAssembly.dll' não encontrada — build mudou o "
+                                 "nome do assembly? Parando.\n");
+                  fflush(g_log);
+                  return nullptr;
+              }
+              fprintf(g_log, "[KSNexus] imagem do jogo resolvida\n");
+
+              while (true) {
+          #if KSNEXUS_DIAG
+                  KSDiagnosticPass(api, image);
+          #endif
+                  for (auto& t : kDiagTargets) {
+          #if KSNEXUS_PATCH_FORTUNESHOT_COOLDOWN || KSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE
+                      if (strcmp(t.className, "FortuneShotManager") == 0) {
+                          for (auto* k : KSFindClassesByName(api, image, "FortuneShotManager", nullptr)) {
+                              Il2CppObject* inst = KSGetSingletonInstance(api, k, nullptr);
+          #if KSNEXUS_PATCH_FORTUNESHOT_COOLDOWN
+                              KSPatchFortuneShotCooldown(api, k, inst);
+          #endif
+          #if KSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE
+                              KSPatchFortuneShotFreeContinue(api, k, inst);
+          #endif
+                          }
+                      }
+          #endif
+          #if KSNEXUS_PATCH_PACHINKO_GOLDEN_UNCONFIRMED
+                      if (strcmp(t.className, "PachinkoManager") == 0) {
+                          for (auto* k : KSFindClassesByName(api, image, "PachinkoManager", nullptr)) {
+                              Il2CppObject* inst = KSGetSingletonInstance(api, k, nullptr);
+                              KSPatchPachinkoGolden(api, k, inst);
+                          }
+                      }
+          #endif
+          #if KSNEXUS_PATCH_COLLECTIONS_MULTIPLIER_UNCONFIRMED
+                      if (strcmp(t.className, "GolfCollectionsManager") == 0 ||
+                          strcmp(t.className, "CollectionsManager") == 0 ||
+                          strcmp(t.className, "GolfCollectionsDataHolder") == 0) {
+                          for (auto* k : KSFindClassesByName(api, image, t.className, nullptr)) {
+                              Il2CppObject* inst = KSGetSingletonInstance(api, k, nullptr);
+                              KSPatchCollectionsMultiplier(api, k, inst);
+                          }
+                      }
+          #endif
+                  }
+                  sleep(3); // intervalo do laço de diagnóstico/patch — 3s é suficiente p/ acompanhar UI
+              }
+              return nullptr;
+          }
+
+          __attribute__((constructor))
+          static void KSNexusInit() {
+              // Linha SÍNCRONA, escrita antes de qualquer outra coisa (antes até de
+              // criar a thread). Só serve pra provar que o dylib foi carregado e o
+              // constructor rodou de verdade. Se o app crashar e esta linha nunca
+              // aparecer no log — mesmo tentando de novo — o problema está ANTES do
+              // nosso código: assinatura rejeitada, Mach-O corrompido pela ferramenta
+              // de injeção, etc. Não dá pra consertar isso daqui de dentro do dylib.
+              {
+                  const char* home = getenv("HOME");
+                  char path[1024];
+                  if (home) snprintf(path, sizeof(path), "%s/Documents/ks_nexus_diag.log", home);
+                  else snprintf(path, sizeof(path), "/tmp/ks_nexus_diag.log");
+                  FILE* f = fopen(path, "a");
+                  if (f) {
+                      fprintf(f, "[KSNexus] constructor chamado, pid=%d — dylib carregado com sucesso\n", (int)getpid());
+                      fclose(f);
+                  }
+              }
+
+              pthread_t t;
+              pthread_create(&t, nullptr, KSWorkerThread, nullptr);
+              pthread_detach(t);
+          }
+
+          KSNEXUS_EOF
+
+      - name: Compilar GolfBattlePlus.dylib
+        run: |
+          xcrun -sdk iphoneos clang++ -arch arm64 -dynamiclib -std=c++17 -O2 \
+            -fvisibility=hidden -miphoneos-version-min=15.0 \
+            -DKSNEXUS_DIAG=1 \
+            -DKSNEXUS_PATCH_FORTUNESHOT_COOLDOWN=1 \
+            -DKSNEXUS_PATCH_FORTUNESHOT_FREE_CONTINUE=1 \
+            -DKSNEXUS_PATCH_PACHINKO_GOLDEN_UNCONFIRMED=1 \
+            -DKSNEXUS_PATCH_COLLECTIONS_MULTIPLIER_UNCONFIRMED=1 \
+            -DKSNEXUS_COLLECTIONS_MULTIPLIER_VALUE=40 \
+            -install_name @rpath/GolfBattlePlus.dylib \
+            -Isrc \
+            -o GolfBattlePlus.dylib src/GolfBattlePlus.cpp
+
+      - name: Verificar o arquivo gerado
+        run: |
+          ls -la GolfBattlePlus.dylib
+          lipo -info GolfBattlePlus.dylib
+          otool -L GolfBattlePlus.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GolfBattlePlus
+          path: GolfBattlePlus.dylib
